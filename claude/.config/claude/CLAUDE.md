@@ -66,8 +66,8 @@ change, and the word `amend` or `squash` when that is the mode.
 # Commit every change
 
 Commit each completed and verified change. Do not wait to be asked, and do not
-end a session with verified work uncommitted. Never push. Commit only if the
-two conditions are true:
+end a session with verified work uncommitted. Commit only if the two
+conditions are true:
 
 - Write the message with the `git-commit` skill, as the section above describes.
 - Check each pull request template in the repository against the change.
@@ -75,14 +75,21 @@ two conditions are true:
 
 If a condition fails, tell the user which one, and do not commit.
 
+# Push branches, the user opens the pull request
+
+Push a branch once its commits meet both conditions above. Push only to a
+`sethdmoore/*` branch, never to the default branch. Use `--force-with-lease`
+only on a branch you created. Then hand the user the pull request step: the
+body and the compare page. The user opens the pull request.
+
 When several commits on a branch are one change, or the history of a branch
 reads as steps toward one result, squash them into one commit and write the
 message for the whole. Keep two commits apart when each stands as a change a
 reader would revert alone.
 
 The user knows that your `gh` access is read-only. Do not say so before a
-commit. Say it only when it blocks an action the user asked for, for example a
-push or a PR comment.
+commit. Say it only when it blocks an action the user asked for, for example
+opening a pull request or a PR comment.
 
 # Where to put drafted GitHub content
 

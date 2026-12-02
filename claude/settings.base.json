@@ -5,7 +5,9 @@
       "Bash(git -C ~/Documents/obsidian/vaults/claude *)",
       "Bash(python3 ~/.config/claude/hooks/notes.py *)",
       "Edit(~/Documents/obsidian/vaults/claude/**)",
-      "Read(~/Documents/obsidian/vaults/claude/**)"
+      "Read(~/Documents/obsidian/vaults/claude/**)",
+      "Bash(git push *)",
+      "Bash(git -C * push *)"
     ]
   },
   "hooks": {
