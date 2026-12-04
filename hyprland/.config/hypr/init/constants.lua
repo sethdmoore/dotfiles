@@ -47,7 +47,7 @@ displays = {
         },
         resolution     = "3840x2160@144",
         depth          = "hdr",
-        scale          = 2.0,
+        scale          = 1.3,
         single_monitor = true,
     },
     desktop = {
@@ -66,6 +66,7 @@ displays = {
     laptop = {
         match      = { description = "BOE NE160QDM-NZ6" },
         resolution = "2560x1600@165",
+        -- resolution = "1920x1080@120",
         depth      = "sdr",
         -- scale      = 1.6,
     },
