@@ -21,19 +21,19 @@ hl.window_rule({
     float = true,
 })
 
-hl.window_rule({
-	-- class: io.github.Faugus.faugus-launcher
-	-- title: Faugus
-	-- initialClass: io.github.Faugus.faugus-launcher
-	-- initialTitle: Faugus
-	name = "faugus-launcher",
-	match = {
-	    initial_title = "^Faugus$",
-	    initial_class = "^io.github.Faugus.faugus-launcher$",
-	},
-	float = false,
-	pseudo = true,
-})
+-- hl.window_rule({
+-- 	-- class: io.github.Faugus.faugus-launcher
+-- 	-- title: Faugus
+-- 	-- initialClass: io.github.Faugus.faugus-launcher
+-- 	-- initialTitle: Faugus
+-- 	name = "faugus-launcher",
+-- 	match = {
+-- 	    initial_title = "^Faugus$",
+-- 	    initial_class = "^io.github.Faugus.faugus-launcher$",
+-- 	},
+-- 	float = false,
+-- 	-- pseudo = true,
+-- })
 
 -- Same corner as Noctalia's notifications. Without this, Wine's Wayland driver can't
 -- place Battle.net's toast, so it lands mid-screen despite its BottomRight setting.

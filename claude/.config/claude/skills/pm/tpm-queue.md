@@ -1,6 +1,6 @@
 ---
 type: deep-dive
-description: "The TPM's work queue and the rules it and its workers follow; the PM points a new TPM here after a /clear"
+description: "The TPM's work queue and the rules it and its workers follow. The PM points a new TPM here after a /clear."
 project: "[[<slug>]]"
 created: <YYYY-MM-DD>
 last_worked_on: <YYYY-MM-DD>

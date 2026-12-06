@@ -56,7 +56,7 @@ displays = {
             -- ~55" (about 1220x690 mm)
             physical    = { max_width = 1400 },
         },
-        resolution     = "3840x2160@120",
+        resolution     = "3840x2160@144",
         -- resolution     = "2560x1440@288",
         depth          = "hdr",
         -- depth          = "sdr",
