@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""tokscore: token use and API-equivalent cost of Claude Code transcripts.
+
+  tokscore [--since DATE] [--until DATE] [--repos DIR ...] [--activity]
+           [--save-baseline NAME] [--no-compare]
+
+Reads ~/.config/claude/projects/*/<id>.jsonl (main sessions) and
+*/<id>/subagents/*.jsonl (subagents). Period default: the last 7 days.
+--until is inclusive. Each API call is counted once (by message id).
+Cost is what the same tokens would cost at API list prices, not a bill.
+
+Scores, one number each:
+  pm_share      main-session Opus cost / total cost. Lower is better.
+  reread_share  main-session cache-read cost / main-session cost. Lower is better.
+  cost_per_commit  total cost / commits carrying a Claude-Session trailer in
+                the period, over the repos given by --repos (default
+                ~/dev/git/* and ~/dotfiles). Lower is better.
+  haiku_mix     subagent cost on haiku / subagent cost. Higher is better.
+
+Without --save-baseline the run is compared with the newest saved baseline.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import subprocess
+import sys
+
+# Source: https://platform.claude.com/docs/en/about-claude/pricing (fetched 2026-12-06).
+# USD per million tokens: input, 5m cache write, 1h cache write, cache read, output.
+PRICES = {
+    "opus-5-5": (4, 5, 8, 0.20, 20),
+    "opus-5": (5, 6.25, 10, 0.50, 25),
+    "sonnet-5-5": (2, 2.5, 4, 0.10, 10),
+    "sonnet-5": (2, 2.5, 4, 0.20, 10),
+    "haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
+}
+# Haiku 5.5 bills a call at these rates when its whole prompt is over 100,000 tokens.
+HAIKU_LONG = (0.50, 0.625, 1, 0.05, 2.50)
+HAIKU_LONG_AT = 100_000
+
+HOME = os.path.expanduser("~")
+PROJECTS = os.path.join(HOME, ".config/claude/projects")
+BASELINES = os.path.join(HOME, "Documents/obsidian/vaults/claude/2-areas/claude-workflow/token-baselines")
+FAMILIES = ("opus", "sonnet", "haiku")
+
+
+def family(model):
+    for f in FAMILIES:
+        if f in model:
+            return f
+    return None
+
+
+def price_for(model, prompt):
+    for key in sorted(PRICES, key=len, reverse=True):
+        if key in model:
+            if key == "haiku-5-5" and prompt > HAIKU_LONG_AT:
+                return HAIKU_LONG
+            return PRICES[key]
+    return None
+
+
+def call_cost(model, u):
+    inp = u.get("input_tokens") or 0
+    cr = u.get("cache_read_input_tokens") or 0
+    cc = u.get("cache_creation_input_tokens") or 0
+    out = u.get("output_tokens") or 0
+    split = u.get("cache_creation") or {}
+    w1 = split.get("ephemeral_1h_input_tokens") or 0
+    w5 = split.get("ephemeral_5m_input_tokens")
+    if w5 is None:
+        w5 = cc - w1
+    p = price_for(model, inp + cr + cc)
+    if p is None:
+        return None
+    parts = (inp * p[0], w5 * p[1] + w1 * p[2], cr * p[3], out * p[4])
+    return [x / 1e6 for x in parts]
+
+
+def scan(since, until_excl, activity):
+    lo = os.stat  # keep local names short in the hot loop
+    since_ts = datetime.datetime.fromisoformat(since).timestamp()
+    seen = set()
+    rows = []
+    unknown = {}
+    files = glob.glob(PROJECTS + "/*/*.jsonl") + glob.glob(PROJECTS + "/*/*/subagents/*.jsonl")
+    for path in files:
+        if lo(path).st_mtime < since_ts:
+            continue
+        sub = "/subagents/" in path
+        cwd = None
+        title = None
+        rec = {"sub": sub, "path": path, "calls": 0, "cost": [0.0] * 4, "fam": {}, "cwd": None, "title": None}
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                has_usage = '"usage":' in line
+                if not has_usage and cwd is not None and (title is not None or not activity):
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if cwd is None and d.get("cwd"):
+                    cwd = d["cwd"]
+                if title is None and d.get("type") == "user":
+                    c = (d.get("message") or {}).get("content")
+                    if isinstance(c, list):
+                        c = " ".join(b.get("text", "") for b in c if isinstance(b, dict))
+                    if isinstance(c, str) and c.strip():
+                        title = " ".join(c.split())[:50]
+                if not has_usage or d.get("type") != "assistant":
+                    continue
+                ts = d.get("timestamp") or ""
+                if ts < since or ts >= until_excl:
+                    continue
+                m = d.get("message") or {}
+                u = m.get("usage")
+                model = m.get("model") or ""
+                key = m.get("id") or d.get("requestId")
+                if not u or key in seen or model.startswith("<"):
+                    continue
+                seen.add(key)
+                c = call_cost(model, u)
+                f = family(model)
+                if c is None or f is None:
+                    unknown[model] = unknown.get(model, 0) + 1
+                    continue
+                rec["calls"] += 1
+                fam = rec["fam"].setdefault(f, {"tok": [0, 0, 0, 0], "cost": [0.0] * 4})
+                toks = (u.get("input_tokens") or 0, u.get("cache_creation_input_tokens") or 0,
+                        u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0)
+                for i in range(4):
+                    fam["tok"][i] += toks[i]
+                    fam["cost"][i] += c[i]
+                    rec["cost"][i] += c[i]
+        if rec["calls"]:
+            rec["cwd"] = cwd or os.path.basename(os.path.dirname(path))
+            rec["title"] = title
+            rows.append(rec)
+    return rows, unknown
+
+
+def count_commits(repos, since, until_excl):
+    hashes = set()
+    for r in repos:
+        if not os.path.exists(os.path.join(r, ".git")):
+            continue
+        try:
+            out = subprocess.run(
+                ["git", "-C", r, "log", "--all", "--grep=^Claude-Session:", "--format=%H",
+                 f"--since={since} 00:00:00 +0000", f"--until={until_excl} 00:00:00 +0000"],
+                capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        hashes.update(out.split())
+    return len(hashes)
+
+
+def label(cwd):
+    parts = cwd.rstrip("/").split("/")
+    return "/".join(parts[-2:]) if len(parts) > 2 else cwd
+
+
+def money(x):
+    return f"${x:,.2f}"
+
+
+def mtok(x):
+    return f"{x / 1e6:,.1f}M"
+
+
+def summarize(rows, commits):
+    tot = lambda r: sum(r["cost"])
+    total = sum(tot(r) for r in rows)
+    main = [r for r in rows if not r["sub"]]
+    sub = [r for r in rows if r["sub"]]
+    main_cost = sum(tot(r) for r in main)
+    sub_cost = sum(tot(r) for r in sub)
+    models = {}
+    for r in rows:
+        for f, v in r["fam"].items():
+            m = models.setdefault(f, {"tok": [0] * 4, "cost": 0.0})
+            for i in range(4):
+                m["tok"][i] += v["tok"][i]
+            m["cost"] += sum(v["cost"])
+    projects = {}
+    for r in rows:
+        p = projects.setdefault(r["cwd"], [0.0, 0.0])
+        p[1 if r["sub"] else 0] += tot(r)
+    main_opus = sum(sum(r["fam"]["opus"]["cost"]) for r in main if "opus" in r["fam"])
+    main_reads = sum(r["cost"][2] for r in main)
+    sub_haiku = sum(sum(r["fam"]["haiku"]["cost"]) for r in sub if "haiku" in r["fam"])
+    div = lambda a, b: a / b if b else None
+    return {
+        "total_cost": total, "main_cost": main_cost, "sub_cost": sub_cost, "commits": commits,
+        "models": models, "projects": projects,
+        "scores": {
+            "pm_share": div(main_opus, total),
+            "reread_share": div(main_reads, main_cost),
+            "cost_per_commit": div(total, commits),
+            "haiku_mix": div(sub_haiku, sub_cost),
+        },
+    }
+
+
+def newest_baseline(skip=None):
+    files = [f for f in glob.glob(BASELINES + "/*.json") if os.path.basename(f)[:-5] != skip]
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def fmt_score(name, v, base, pct):
+    if v is None:
+        return "n/a"
+    s = f"{v:.1%}" if pct else money(v)
+    if base is None:
+        return s
+    b = f"{base:.1%}" if pct else money(base)
+    delta = (v - base) * 100 if pct else v - base
+    sign = "+" if delta >= 0 else "-"
+    d = f"{abs(delta):.1f} pts" if pct else money(abs(delta))
+    return f"{s} (baseline {b}, {sign}{d})"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Token use and API-equivalent cost of Claude Code transcripts.")
+    today = datetime.date.today()
+    ap.add_argument("--since", default=(today - datetime.timedelta(days=7)).isoformat())
+    ap.add_argument("--until", default=today.isoformat(), help="inclusive")
+    ap.add_argument("--repos", nargs="*")
+    ap.add_argument("--activity", action="store_true")
+    ap.add_argument("--save-baseline", metavar="NAME")
+    a = ap.parse_args()
+    until_excl = (datetime.date.fromisoformat(a.until) + datetime.timedelta(days=1)).isoformat()
+    repos = a.repos if a.repos else sorted(glob.glob(HOME + "/dev/git/*")) + [HOME + "/dotfiles"]
+    repos = [os.path.expanduser(r) for r in repos]
+
+    rows, unknown = scan(a.since, until_excl, a.activity)
+    s = summarize(rows, count_commits(repos, a.since, until_excl))
+    sc = s["scores"]
+
+    base = None
+    if a.save_baseline:
+        os.makedirs(BASELINES, exist_ok=True)
+        out = {"name": a.save_baseline, "since": a.since, "until": a.until, "total_cost": s["total_cost"],
+               "main_cost": s["main_cost"], "sub_cost": s["sub_cost"], "commits": s["commits"],
+               "scores": sc, "models": s["models"],
+               "projects": {k: {"main": v[0], "sub": v[1]} for k, v in s["projects"].items()}}
+        with open(os.path.join(BASELINES, a.save_baseline + ".json"), "w") as fh:
+            json.dump(out, fh, indent=2)
+            fh.write("\n")
+    else:
+        path = newest_baseline()
+        if path:
+            with open(path) as fh:
+                base = json.load(fh)
+
+    bs = (base or {}).get("scores", {})
+    lines = [f"tokscore {a.since} to {a.until}: {money(s['total_cost'])} API-equivalent, "
+             f"{len(rows)} transcripts, {s['commits']} Claude-Session commits"
+             + (f", baseline {base['name']}" if base else "")]
+    for f in FAMILIES:
+        m = s["models"].get(f)
+        if m:
+            t = m["tok"]
+            lines.append(f"{f:7} in {mtok(t[0])} write {mtok(t[1])} read {mtok(t[2])} out {mtok(t[3])}  {money(m['cost'])}")
+    lines.append(f"split   main {money(s['main_cost'])}, subagents {money(s['sub_cost'])}")
+    top = sorted(s["projects"].items(), key=lambda kv: -sum(kv[1]))[:4]
+    lines.append("projects " + ", ".join(f"{label(k)} {money(sum(v))}" for k, v in top))
+    lines.append("PM share (main Opus / total, lower better)      " + fmt_score("pm", sc["pm_share"], bs.get("pm_share"), True))
+    lines.append("Context re-read (main reads / main, lower)      " + fmt_score("rr", sc["reread_share"], bs.get("reread_share"), True))
+    lines.append("Cost per commit (total / commits, lower)        " + fmt_score("cpc", sc["cost_per_commit"], bs.get("cost_per_commit"), False))
+    lines.append("Worker mix (subagent haiku share, higher)       " + fmt_score("hm", sc["haiku_mix"], bs.get("haiku_mix"), True))
+    print("\n".join(lines))
+    if unknown:
+        print("unpriced models skipped: " + ", ".join(f"{k or '?'} x{v}" for k, v in unknown.items()), file=sys.stderr)
+    if a.save_baseline:
+        print(f"saved baseline {a.save_baseline}", file=sys.stderr)
+
+    if a.activity:
+        print()
+        for r in sorted(rows, key=lambda r: -sum(r["cost"]))[:10]:
+            base_name = os.path.basename(r["path"])[:-6]
+            kind = "agent" if r["sub"] else "main "
+            fams = "+".join(f for f in FAMILIES if f in r["fam"])
+            print(f"{money(sum(r['cost'])):>9} {kind} {base_name[-8:]} {label(r['cwd']):18.18} "
+                  f"{fams:12} {r['calls']:4} calls  {r['title'] or ''}")
+
+
+if __name__ == "__main__":
+    main()
