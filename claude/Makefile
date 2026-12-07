@@ -68,12 +68,18 @@ VAULT_REMOTE ?= ssh://git@git.supercell.home:10023/mcapplbee/claude.git
 
 .PHONY: vault
 vault:
-	@if [ ! -d '$(VAULT)/.git' ] && command -v jj >/dev/null 2>&1 && mkdir -p '$(dir $(VAULT))' \
-	  && jj --quiet git clone --colocate '$(VAULT_REMOTE)' '$(VAULT)' >/dev/null 2>&1; then \
-	  jj --quiet -R '$(VAULT)' config set --repo user.name "$$(git config user.name)" \
-	  && jj --quiet -R '$(VAULT)' config set --repo user.email "$$(git config user.email)" \
-	  && echo 'cloned the vault from $(VAULT_REMOTE)'; \
+	@if [ ! -d '$(VAULT)/.git' ] && command -v jj >/dev/null 2>&1 && mkdir -p '$(dir $(VAULT))'; then \
+	  if err=$$(jj --quiet git clone --colocate '$(VAULT_REMOTE)' '$(VAULT)' 2>&1 >/dev/null); then \
+	    jj --quiet -R '$(VAULT)' config set --repo user.name "$$(git config user.name)" 2>/dev/null \
+	    && jj --quiet -R '$(VAULT)' config set --repo user.email "$$(git config user.email)" 2>/dev/null \
+	    && jj --quiet -R '$(VAULT)' metaedit --update-author -r @ \
+	    && echo 'cloned the vault from $(VAULT_REMOTE)'; \
+	  else \
+	    echo "could not clone $(VAULT_REMOTE), making a new local vault instead: $$err" >&2; \
+	  fi; \
 	fi
+	@[ ! -d '$(VAULT)/.git' ] || git -C '$(VAULT)' remote get-url origin >/dev/null 2>&1 \
+	  || echo '$(VAULT) has no remote, so it does not sync. To use the shared vault, move it aside and rerun make vault.'
 	@if [ ! -d '$(VAULT)/.git' ] && [ -f '$(SEED)' ]; then \
 	  i=0; for d in '$(VAULT)/memory' '$(OLD_MEMORY)'; do \
 	    [ -d "$$d" ] || continue; i=$$((i+1)); mkdir -p '$(STAGED)'; mv "$$d" "$(STAGED)/$$i"; \
