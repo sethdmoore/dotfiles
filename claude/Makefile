@@ -64,9 +64,16 @@ OLD_MEMORY ?= $(HOME)/Documents/vaults/obsidian/claude/memory
 STAGED := $(HOME)/claude-memory-before-seed
 BEFORE := $(HOME)/claude-vault-rules-before-dotfiles
 RULES := $(CURDIR)/vault
+VAULT_REMOTE ?= ssh://git@git.supercell.home:10023/mcapplbee/claude.git
 
 .PHONY: vault
 vault:
+	@if [ ! -d '$(VAULT)/.git' ] && command -v jj >/dev/null 2>&1 && mkdir -p '$(dir $(VAULT))' \
+	  && jj --quiet git clone --colocate '$(VAULT_REMOTE)' '$(VAULT)' >/dev/null 2>&1; then \
+	  jj --quiet -R '$(VAULT)' config set --repo user.name "$$(git config user.name)" \
+	  && jj --quiet -R '$(VAULT)' config set --repo user.email "$$(git config user.email)" \
+	  && echo 'cloned the vault from $(VAULT_REMOTE)'; \
+	fi
 	@if [ ! -d '$(VAULT)/.git' ] && [ -f '$(SEED)' ]; then \
 	  i=0; for d in '$(VAULT)/memory' '$(OLD_MEMORY)'; do \
 	    [ -d "$$d" ] || continue; i=$$((i+1)); mkdir -p '$(STAGED)'; mv "$$d" "$(STAGED)/$$i"; \

@@ -12,7 +12,8 @@
   notes.py match <dir>                notes whose `paths` field contains dir, closest first
   notes.py context <dir>              the brief the SessionStart hook injects: the note that claims dir, or the newest notes
   notes.py fold-memory <dir ...>      move memories saved before the vault existed into memory/, and index them
-  notes.py stop                       the Stop hook: commits the turn's vault edits, prints a block decision or nothing
+  notes.py stop                       the Stop hook: starts a snapshot, prints a block decision or nothing
+  notes.py snapshot                   commit every vault change with jj, then pull and push main when the vault has a remote named origin
   notes.py usage [days]               tokens each command printed over the last 7 days, or [days], and the largest runs
 
 A note is a path, or a link target such as claude-workflow/hooks. A section is
@@ -22,10 +23,16 @@ or by a prefix that only one heading has.
 Every run appends one line to $XDG_STATE_HOME/claude-vault/usage.tsv (default
 ~/.local/state): time, tokens printed, command, arguments. The log stays on this
 machine and never rotates.
+
+With a remote named origin, snapshot fetches, rebases local notes onto main@origin and pushes main.
+context runs one within 10 seconds, and the read commands run one when the last is over 5 minutes old.
+A sync that cannot finish prints one line to stderr and never fails the command.
 """
+import contextlib
 import datetime
 import fcntl
 import fnmatch
+import io
 import json
 import math
 import os
@@ -356,11 +363,13 @@ def match(args):
 
 
 def context(args):
+    quiet_sync(CONTEXT_SYNC_SECONDS, commit=True)
+    warning = sync_warning()
     matched = matches(args[0])
     command = f"python3 {tilde(SELF)}"
     lines = [f"Your Obsidian vault at {tilde(VAULT)} is your memory of projects across sessions. Before you write a note, run `{command} +top CLAUDE`, which names the sections to load. Do not read the whole file."]
     if not matched and any(pathlib.Path(args[0]).expanduser().resolve().is_relative_to(s) for s in SCRATCH):
-        print(lines[0])
+        print("\n".join(lines + [warning] * bool(warning)))
         return
     if not matched:
         lines.append("No note lists this directory in `paths`. If Seth asks to resume without naming a project, show him the notes below and ask which one. If the work here will span sessions, add the directory to a note's `paths`, or create a project note.")
@@ -376,6 +385,8 @@ def context(args):
     # Other sessions update the other notes all day, so a claimed directory gets its own note alone.
     if not matched:
         lines += recent_lines()
+    if warning:
+        lines.append(warning)
     print("\n".join(lines))
 
 
@@ -507,38 +518,163 @@ def commit_message(names):
 QUIET = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "false", "JJ_EDITOR": "false", "EDITOR": "false", "VISUAL": "false"}
 
 
-def jj(*args):
+DEADLINE = None
+SYNC_ENV = {**QUIET, "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=5"}
+SYNC_MAX_AGE = 300
+CONTEXT_SYNC_SECONDS = 10
+NETWORK = "network"
+
+
+def jj(*args, env=QUIET):
     """With --quiet, jj writes only warnings to stderr, such as a file over its 1 MiB limit that it refused to track.
 
     It runs in the vault because jj prints paths relative to the working directory."""
+    timeout = 120 if DEADLINE is None else min(120, DEADLINE - time.monotonic())
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(args, 0)
     done = subprocess.run(
         [shutil.which("jj") or "jj", "--no-pager", "--quiet", "--color=never", "-R", str(VAULT), *args],
-        capture_output=True, text=True, timeout=120, check=True, cwd=VAULT,
-        stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, **QUIET},
+        capture_output=True, text=True, timeout=timeout, check=True, cwd=VAULT,
+        stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, **env},
     )
     sys.stderr.write(done.stderr)
     return done.stdout
 
 
-def snapshot(args):
-    """Commits every vault change since the last run: subagent writes, Obsidian edits, and turns the Stop hook missed."""
-    if not (VAULT / ".jj").is_dir():
-        sys.exit(f"{tilde(VAULT)} is not a jj repository. Run: jj git init --colocate {tilde(VAULT)}")
-    # jj survives two runs at once, but both commit the same change and leave an extra head. A second run skips instead.
+def revs(revset):
+    return jj("log", "--no-graph", "-r", revset, "-T", 'commit_id ++ "\\n"').split()
+
+
+def conflict_files():
+    files = []
+    for rev in revs("conflicts() & ::@"):
+        files += [line.split("    ")[0].strip() for line in jj("resolve", "--list", "-r", rev).splitlines() if line.strip()]
+    return sorted(set(files))
+
+
+def has_origin():
+    return any(line.split()[:1] == ["origin"] for line in jj("git", "remote", "list").splitlines())
+
+
+def record_sync(failure=""):
+    """The brief reads the status file. An unreachable origin is not a warning, since a laptop away from the LAN is normal."""
+    USAGE.parent.mkdir(parents=True, exist_ok=True)
+    (USAGE.parent / "sync.status").write_text(failure)
+    if failure in ("", NETWORK):
+        (USAGE.parent / "sync.stamp").touch()
+
+
+def sync_failed(message):
+    print(f"vault sync: {message}", file=sys.stderr)
+    record_sync(message)
+
+
+def sync():
+    """Fetch, rebase local notes onto main@origin, push main. Needs the snapshot lock."""
+    try:
+        if not has_origin():
+            record_sync()
+            return
+        try:
+            jj("git", "fetch", "--remote", "origin", env=SYNC_ENV)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            print("vault sync: origin is unreachable, skipped", file=sys.stderr)
+            record_sync(NETWORK)
+            return
+        if revs("present(main@origin)"):
+            if not revs("present(main@origin) & ::@"):
+                if not revs("(::@ & ::main@origin) ~ root()"):
+                    sync_failed(f"{tilde(VAULT)} and main@origin share no history, so nothing was pulled or pushed. Another machine's vault needs its own clone")
+                    return
+                jj("rebase", "-b", "@", "-d", "main@origin")
+            # This also resolves a main bookmark that the fetch left conflicted.
+            jj("bookmark", "set", "main", "-r", "@-")
+        files = conflict_files()
+        if files:
+            sync_failed(f"merge conflicts in {', '.join(files)}, not pushed. Run `jj resolve` in {tilde(VAULT)}")
+            return
+        if revs("present(main) ~ present(main@origin)"):
+            jj("git", "push", "--remote", "origin", "--bookmark", "main", env=SYNC_ENV)
+        record_sync()
+    except subprocess.CalledProcessError as error:
+        sync_failed(f"jj {' '.join(error.cmd[6:])} failed: {error.stderr.strip()}")
+    except subprocess.TimeoutExpired as error:
+        sync_failed(f"jj {' '.join(error.cmd[6:])} timed out")
+
+
+def take_lock():
+    """jj survives two runs at once, but both commit the same change and leave an extra head. A second run skips instead."""
     USAGE.parent.mkdir(parents=True, exist_ok=True)
     lock = open(USAGE.parent / "snapshot.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        return
-    try:
-        changed = jj("diff", "--name-only", "-r", "@").splitlines()
-        if not changed:
-            return
+        return None
+    return lock
+
+
+def commit_changes():
+    changed = jj("diff", "--name-only", "-r", "@").splitlines()
+    if changed:
         jj("commit", "-m", commit_message(changed))
         jj("bookmark", "move", "--from", "heads(::@- & bookmarks())", "--to", "@-")
-    except subprocess.CalledProcessError as error:
-        sys.exit(f"jj {' '.join(error.cmd[6:])} failed: {error.stderr.strip()}")
+
+
+def snapshot(args):
+    """Commits every vault change since the last run: subagent writes, Obsidian edits, and turns the Stop hook missed. Then syncs with origin."""
+    if not (VAULT / ".jj").is_dir():
+        sys.exit(f"{tilde(VAULT)} is not a jj repository. Run: jj git init --colocate {tilde(VAULT)}")
+    lock = take_lock()
+    if lock is None:
+        return
+    try:
+        commit_changes()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"jj {' '.join(error.cmd[6:])} failed: {getattr(error, 'stderr', None) or 'timed out'}".strip())
+    sync()
+
+
+def quiet_sync(seconds, commit=False):
+    """A sync for a command whose stdout Claude reads. It prints nothing, and any failure is swallowed."""
+    global DEADLINE
+    if not (VAULT / ".jj").is_dir() or not shutil.which("jj"):
+        return
+    lock = take_lock()
+    if lock is None:
+        return
+    DEADLINE = time.monotonic() + seconds
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            if commit:
+                commit_changes()
+            sync()
+    except Exception:
+        pass
+    finally:
+        DEADLINE = None
+        lock.close()
+
+
+def stale_sync():
+    """Read commands pull notes other machines pushed, at most once every SYNC_MAX_AGE seconds."""
+    stamp = USAGE.parent / "sync.stamp"
+    if not stamp.exists() or time.time() - stamp.stat().st_mtime > SYNC_MAX_AGE:
+        quiet_sync(CONTEXT_SYNC_SECONDS)
+
+
+def sync_warning():
+    try:
+        if not (VAULT / ".jj").is_dir() or not shutil.which("jj"):
+            return None
+        failure = (USAGE.parent / "sync.status").read_text() if (USAGE.parent / "sync.status").exists() else ""
+        files = conflict_files() if has_origin() else []
+    except Exception:
+        return None
+    if files:
+        return f"Vault warning: merge conflicts in {', '.join(files[:3])}, so notes are not synced to origin. Fix: run `jj resolve` in {tilde(VAULT)}."
+    if failure and failure != NETWORK:
+        return f"Vault warning: the last sync failed: {failure}"
+    return None
 
 
 def spawn_snapshot():
@@ -634,6 +770,8 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) < 2 or (sys.argv[1] in ("match", "context", "fold-memory") and len(sys.argv) < 3):
             sys.exit(__doc__)
+        if command in ("index", "match", "recent", "show"):
+            stale_sync()
         if command in commands:
             commands[command](sys.argv[2:])
         else:

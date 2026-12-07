@@ -123,7 +123,7 @@ notes.py <note>                      the whole note, for a deep dive you will re
 4. After working on a project: rewrite State, and the Summary when State changed. Update `status`, `next_action`, `last_worked_on`, add each new source to References, and add a Log line.
 5. After every edit, run `notes.py tokens <changed files>`. It also reports what `check` finds. Fix each problem.
 6. Done, dropped, or paused for over 30 days: set `status`, then `mv 1-projects/<slug> 4-archive/`.
-7. The vault is a jj repository colocated with git, with no remote, one per machine. The Stop hook's snapshot commits every change in the vault, including subagent writes and Obsidian edits, so do not commit by hand. `git log` still works.
+7. The vault is a jj repository colocated with git. The Stop hook's snapshot commits every change in the vault, including subagent writes and Obsidian edits, so do not commit by hand. When the vault has a remote named `origin`, the snapshot also fetches, rebases onto `main@origin` and pushes `main`, SessionStart pulls first, and merge conflicts stop the push until `jj resolve`. A vault with unrelated history is never synced. `git log` still works.
 
 ## Calendar reminders
 
